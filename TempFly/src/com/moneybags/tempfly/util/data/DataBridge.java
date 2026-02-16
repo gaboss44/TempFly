@@ -5,8 +5,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -15,26 +17,21 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.Map.Entry;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
-import java.util.zip.DataFormatException;
 
+import org.bson.Document;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import com.moneybags.tempfly.TempFly;
-import com.moneybags.tempfly.hook.TempFlyHook;
-import com.moneybags.tempfly.hook.HookManager;
-import com.moneybags.tempfly.hook.HookManager.Genre;
 import com.moneybags.tempfly.util.Console;
-import com.moneybags.tempfly.util.U;
-import com.moneybags.tempfly.util.V;
 import com.mysql.cj.jdbc.MysqlConnectionPoolDataSource;
 import com.mysql.cj.jdbc.MysqlDataSource;
 
@@ -43,6 +40,10 @@ public class DataBridge implements DataFileHolder {
 
 	private TempFly tempfly;
 	private MysqlDataSource dataSource;
+	// MongoDB and SQLite handlers loaded via reflection to avoid class loading issues
+	private Object mongoHandler;
+	private Object sqliteHandler;
+	private Connection migrationConnection = null;
 	
 	private File dataf;
 	private FileConfiguration data;
@@ -63,8 +64,21 @@ public class DataBridge implements DataFileHolder {
 		return dataSource;
 	}
 	
+	public boolean hasDatabaseEnabled() {
+		return dataSource != null || mongoHandler != null || sqliteHandler != null;
+	}
+
+	// Helpers for checking specific database types
 	public boolean hasSqlEnabled() {
 		return dataSource != null;
+	}
+
+	public boolean hasMongoEnabled() {
+		return mongoHandler != null;
+	}
+
+	public boolean hasSqliteEnabled() {
+		return sqliteHandler != null;
 	}
 	
 	public boolean connectSql() throws SQLException {
@@ -83,20 +97,96 @@ public class DataBridge implements DataFileHolder {
 		
 	    try (Connection conn = dataSource.getConnection()) {
 	        if (!conn.isValid(1)) {
-	        	Console.severe("Could not establish a connection to the database!");
+	        	Console.severe("Could not establish a connection to MySQL database!");
 	            return false;
-	        }
+	        } else {
+				Console.info("Successfully connected to MySQL database!");
+			}
 	    } 
 	    
 	    this.dataSource = dataSource;
 	    return true;
 	}
+
+	public boolean connectMongo() {
+		try {
+			// Load MongoDBHandler via reflection to avoid class loading issues
+			Class<?> handlerClass = Class.forName("com.moneybags.tempfly.util.data.MongoDBHandler");
+			this.mongoHandler = handlerClass.getDeclaredConstructor().newInstance();
+			
+			// Get configuration section
+			ConfigurationSection section = Files.config.getConfigurationSection("system.mongodb");
+			
+			// Call connect method via reflection
+			java.lang.reflect.Method connectMethod = handlerClass.getMethod("connect", ConfigurationSection.class);
+			boolean success = (boolean) connectMethod.invoke(mongoHandler, section);
+			
+			if (!success) {
+				this.mongoHandler = null;
+				return false;
+			}
+			
+			return true;
+			
+		} catch (ClassNotFoundException e) {
+			Console.severe("MongoDB driver not found! This feature requires the SHADED version of TempFly.");
+			Console.severe("Download from: https://github.com/Etanarvazac/TempFly_XCraft/releases (use TempFly-X.X.X-shaded.jar)");
+			return false;
+		} catch (NoClassDefFoundError e) {
+			Console.severe("MongoDB driver classes missing! This feature requires the SHADED version of TempFly.");
+			Console.severe("Download from: https://github.com/Etanarvazac/TempFly_XCraft/releases (use TempFly-X.X.X-shaded.jar)");
+			return false;
+		} catch (Exception e) {
+			Console.severe("Failed to load MongoDB handler!");
+			e.printStackTrace();
+			return false;
+		}
+	}
+
+	public boolean connectSqlite() {
+		try {
+			// Load SQLiteHandler via reflection to avoid class loading issues
+			Class<?> handlerClass = Class.forName("com.moneybags.tempfly.util.data.SQLiteHandler");
+			this.sqliteHandler = handlerClass.getConstructor(TempFly.class).newInstance(tempfly);
+			
+			// Get configuration section
+			ConfigurationSection section = Files.config.getConfigurationSection("system.sqlite");
+			
+			// Call connect method via reflection
+			java.lang.reflect.Method connectMethod = handlerClass.getMethod("connect", ConfigurationSection.class);
+			boolean success = (boolean) connectMethod.invoke(sqliteHandler, section);
+			
+			if (!success) {
+				this.sqliteHandler = null;
+				return false;
+			}
+			
+			return true;
+			
+		} catch (ClassNotFoundException e) {
+			Console.severe("SQLite driver not found! This feature requires the SHADED version of TempFly or Spigot, Paper, or Purpur server types, which includes the drivers..");
+			Console.severe("Download from: https://github.com/Etanarvazac/TempFly_XCraft/releases (use TempFly-X.X.X-shaded.jar)");
+			return false;
+		} catch (NoClassDefFoundError e) {
+			Console.severe("SQLite driver classes missing! This feature requires the SHADED version of TempFly or Spigot, Paper, or Purpur server types, which includes the drivers.");
+			Console.severe("Download from: https://github.com/Etanarvazac/TempFly_XCraft/releases (use TempFly-X.X.X-shaded.jar)");
+			return false;
+		} catch (Exception e) {
+			Console.severe("Failed to load SQLite handler!");
+			e.printStackTrace();
+			return false;
+		}
+	}
 	
-	private void initDb() throws IOException, SQLException {
+	private void initMySqlDb() throws SQLException {
 	    String setup;
 	    try (InputStream in = tempfly.getResource("dbsetup.sql")) {
 	        setup = new BufferedReader(new InputStreamReader(in)).lines().collect(Collectors.joining("\n"));
-	    } 
+	    } catch (IOException e) {
+			Console.severe("Failed to load database setup script!");
+			e.printStackTrace();
+			return;
+		}
 	    String[] queries = setup.split(";");
 	    for (String query : queries) {
 	        if (query.isBlank()) continue;
@@ -105,17 +195,50 @@ public class DataBridge implements DataFileHolder {
 	            stmt.execute();
 	        } 
 	    }
-	    Console.info("§2Database setup complete.");
+	    Console.info("MySQL setup complete.");
+	}
+
+	private void initMongoDB () {
+		try {
+			if (mongoHandler != null) {
+				// Call initialize method via reflection
+				java.lang.reflect.Method initMethod = mongoHandler.getClass().getMethod("initialize");
+				initMethod.invoke(mongoHandler);
+			}
+		} catch (Exception e) {
+			Console.severe("MongoDB setup failed.");
+			e.printStackTrace();
+		}
+	}
+
+	private void initSqlite() {
+		try {
+			if (sqliteHandler != null) {
+				// Call initialize method via reflection
+				java.lang.reflect.Method initMethod = sqliteHandler.getClass().getMethod("initialize");
+				initMethod.invoke(sqliteHandler);
+			}
+		} catch (Exception e) {
+			Console.severe("SQLite setup failed.");
+			e.printStackTrace();
+		}
 	}
 	
-	public DataBridge(TempFly tempfly) throws IOException, SQLException {
+	public DataBridge(TempFly tempfly) throws SQLException {
 		this.tempfly = tempfly;
+		// Try each database based on priority order: MySQL > MongoDB > SQLite
 		if (Files.config.getBoolean("system.mysql.enabled")) {
 			connectSql();
-			initDb();
+			initMySqlDb();
+		} else if (Files.config.getBoolean("system.mongodb.enabled")) {
+			connectMongo();
+			initMongoDB();
+		} else if (Files.config.getBoolean("system.sqlite.enabled")) {
+			connectSqlite();
+			initSqlite();
 		}
 		
-		// If connection is null we will default to yaml storage.
+		// If database connection could not be established, fall back to YAML file.
 		if (!hasSqlEnabled()) {
 			dataf = new File(tempfly.getDataFolder(), "data.yml");
 		    if (!dataf.exists()){
@@ -124,7 +247,7 @@ public class DataBridge implements DataFileHolder {
 		    }
 		    data = new YamlConfiguration();  
 		    try { data.load(dataf); } catch (Exception e1) {
-		    	Console.severe("There is a problem inside the data.yml, If you cannot fix the issue, please contact the developer.");
+		    	Console.severe("There is a problem inside data.yml!");
 		        e1.printStackTrace();
 		    }
 		    formatYamlData(tempfly);
@@ -140,7 +263,7 @@ public class DataBridge implements DataFileHolder {
 	private void formatYamlData(TempFly plugin) {
 		double version = data.getDouble("version", 0.0);
 		if (version < 2.0) {
-			Console.warn("Your data file needs to update to support the current version. Updating to version 2.0 now...");
+			Console.warn("Updating data.yml to version 2.0...");
 			if (!backupLegacyData("update_2_backup_")) {
 				Bukkit.getPluginManager().disablePlugin(plugin);
 				return;
@@ -171,7 +294,6 @@ public class DataBridge implements DataFileHolder {
 			saveData();
 			
 		} else if (version < 3.0) {
-			Console.warn("", "This tempfly version has a new data management system, (data.yml) will be backed for your safety.", "");
 			if (!backupLegacyData("update_3_backup_")) {
 				Bukkit.getPluginManager().disablePlugin(plugin);
 				return;
@@ -217,10 +339,6 @@ public class DataBridge implements DataFileHolder {
 	public void stageChange(DataPointer pointer, Object data, DataFileHolder fileHolder) {
 		DataValue value = pointer.getValue();
 		String[] path = pointer.getPath();
-		if (V.debug) {//Console.debug(""); Console.debug("-----------Staging new change-----------"); Console.debug("--| Type: " + value.toString()); Console.debug("--| Path: " + U.arrayToString(pointer.getPath(), " | ")); Console.debug("--| Data: " + String.valueOf(data));
-		}
-		
-		
 		changes.put(pointer, new StagedChange(value, data, path, fileHolder));
 	}
 	
@@ -233,7 +351,6 @@ public class DataBridge implements DataFileHolder {
 	 * Adds all the staged changes to the manual batch and runs the async batch collector.
 	 */
 	public void commitAll() {
-		Console.debug("", "--------> DataBridge Commit <--------", "--|>> Adding (ALL) changes to the commit queue");
 		manualCommit.clear();
 		manualCommit.addAll(changes.keySet());
 		if (manualCommit.size() == 0) {
@@ -250,32 +367,21 @@ public class DataBridge implements DataFileHolder {
 	private void executeCommit() {
 		List<StagedChange> commit = new ArrayList<>();
 		
-		if (V.debug) {Console.debug("", "-|>>>>> Preparing to execute the commit queue");}
-		
 		List<DataPointer> pl = new ArrayList<>();
 		pl.addAll(manualCommit);
 		manualCommit.clear();
 		
-		pointers:
 		for (DataPointer pointer: pl) {
-			if (V.debug) {Console.debug("", "--| Looking for data type:" + pointer.getValue().toString(), "--| Path:" + U.arrayToString(pointer.getPath(), " | "));}
-			Console.debug("looking for: " + pointer.hashCode());
 			StagedChange change = changes.get(pointer);
 			if (change != null) {
-				Console.debug("--|> Found a staged change that matches: data=(" + change.getData() + ")");
 				commit.add(change);
 				changes.remove(pointer);
-				continue pointers;
 			}
- 			Console.debug("--|> No changes to save for this type...");
 		}	
 		
-		
-		if (commit.size() == 0 && V.debug) { Console.debug(">>>>> No changes to save...", "-----------End commit---------", "");
+		if (commit.size() == 0) {
 			return;
 		}
-		
-		if (V.debug) { Console.debug("Preparing to set value for (" + String.valueOf(commit.size()) + ") change" + (commit.size() > 1 ? "s" : "") + " found...");}
 		List<DataFileHolder> altered = new ArrayList<>();
 		for (StagedChange change: commit) {
 			DataFileHolder holder = change.getValue().getTable().getDataFileHolder(tempfly);
@@ -285,16 +391,18 @@ public class DataBridge implements DataFileHolder {
 			try {
 				setValue(change, holder.forceYaml());
 			} catch (SQLException e) {
+				// SQL-based exceptions, since these are more detailed.
 				e.printStackTrace();
-				continue;
+			} catch (Exception e) {
+				// All other exceptions, for MongoDB or YAML.
+				e.printStackTrace();
 			}
 		}
 		for (DataFileHolder holder: altered) {
-			if (!hasSqlEnabled() || holder.forceYaml()) {
+			if (!hasDatabaseEnabled() || holder.forceYaml()) {
 				holder.saveData();
 			}
 		}
-		Console.debug("-----------End commit---------", "");
 	}
 	
 	/**
@@ -303,7 +411,6 @@ public class DataBridge implements DataFileHolder {
 	 */
 	public void manualCommit(DataPointer... pointers) {
 		manualCommit.addAll(Arrays.asList(pointers));
-		Console.debug(manualCommit.toString());
 		executor.submit(() -> {
 			executeCommit();
 		});
@@ -328,57 +435,92 @@ public class DataBridge implements DataFileHolder {
 	public Object getValue(DataPointer pointer) throws SQLException {
 		DataValue value = pointer.getValue();
 		String[] path = pointer.getPath();
-		if (V.debug) {Console.debug("", "-----Data Bridge Get Value-----", "--| Type: " + value.toString(), "--| Path: " + U.arrayToString(pointer.getPath(), " | "));	}
 		
-		Console.debug("--| Checking local staged changes");
-		
+		// Let's first check for changes.
 		StagedChange change = changes.get(pointer);
 		if (change != null) {
-			Console.debug("--|> found cached value... Returning local data!");
 			return change.getData();
 		}
-		Console.debug("--|> No local data found, prepare for data retrieval!");
 		
-		if (!hasSqlEnabled()) {
-			Console.debug("--| Using YAML");
-			int index = 0;
-			StringBuilder sb = new StringBuilder();
-			for (String s: value.getYamlPath()) {
-				sb.append((sb.length() > 0 ? "." : "") + s);
-				if (path.length > index) {
-					sb.append("." + path[index]);
+		// Since there was, let's get the data from the correct storage.
+		if (hasSqlEnabled() || hasSqlEnabled()) {
+			// MySQL or SQLite reading operation
+			DataTable table = value.getTable();
+			String statement = "SELECT " + value.getSqlColumn() + " FROM " + table.getSqlTable()
+					+ " WHERE " + table.getPrimaryKey() + " = ?";
+			try (PreparedStatement st = prepareStatement(statement)) {
+				st.setString(1, path[0]);
+				ResultSet sresult = st.executeQuery();
+				if (sresult.next()) {
+					return sresult.getObject(value.getSqlColumn());
 				}
-				index++;
+			}
+		} else if (hasMongoEnabled()) {
+			// MongoDB reading operation via handler
+			try {
+				String collectionName = value.getTable().getSqlTable();
+				String primaryKey = value.getTable().getPrimaryKey();
+				String column = value.getSqlColumn();
+				
+				// Call findDocument via reflection
+				java.lang.reflect.Method findMethod = mongoHandler.getClass().getMethod("findDocument", 
+					String.class, String.class, String.class);
+				Object document = findMethod.invoke(mongoHandler, collectionName, primaryKey, path[0]);
+				
+				if (document != null) {
+					// Call get method on Document via reflection
+					java.lang.reflect.Method getMethod = document.getClass().getMethod("get", Object.class);
+					return getMethod.invoke(document, column);
+				}
+			} catch (Exception e) {
+				e.printStackTrace();
+			}
+		} else {
+			// YAML reading operation
+			StringBuilder sb = new StringBuilder();
+			for (int i = 0; i < value.getYamlPath().length; i++) {
+				String s = value.getYamlPath()[i];
+				if (sb.length() > 0) {
+					sb.append(".");
+				}
+				sb.append(s);
+				// Insert path elements between yamlPath segments
+				if (i < path.length) {
+					sb.append(".").append(path[i]);
+				}
 			}
 			return value.getTable().getDataFileHolder(tempfly).getDataConfiguration().get(sb.toString());
-		} else {
-			Console.debug("--| Using SQL");
-			DataTable table = value.getTable();
-			
-			
-			String statement = "SELECT " + value.getSqlColumn() + " FROM " + table.getSqlTable() + " WHERE " + table.getPrimaryKey() + " = ?";
-			Console.debug(statement);
-			try (PreparedStatement st = dataSource.getConnection().prepareStatement(statement)) {
-				st.setString(1, path[0]);
-				ResultSet result = st.executeQuery();
-		        if (result.next()) {
-		            return result.getObject(value.getSqlColumn());
-		        }
-			}
 		}
 		return null;
 	}
 	
 	public PreparedStatement prepareStatement(String statement) {
-		if (!hasSqlEnabled()) {
+		if (!hasSqlEnabled() && !hasSqliteEnabled()) {
 			return null;
 		}
 		try {
-			return getDataSource().getConnection().prepareStatement(statement);
+			if (migrationConnection != null && !migrationConnection.isClosed())
+				return migrationConnection.prepareStatement(statement);
+
+			// Check which SQL method
+			if (hasSqlEnabled()) {
+				return dataSource.getConnection().prepareStatement(statement);
+			} else if (hasSqliteEnabled()) {
+				// Get connection from SQLite handler via reflection
+				java.lang.reflect.Method getConnectionMethod = sqliteHandler.getClass().getMethod("getConnection");
+				Connection conn = (Connection) getConnectionMethod.invoke(sqliteHandler);
+				// Check if connection is valid before using it
+				if (conn == null || conn.isClosed()) {
+					return null;
+				}
+				return conn.prepareStatement(statement);
+			}
 		} catch (SQLException e) {
 			e.printStackTrace();
-			return null;
+		} catch (Exception e) {
+			e.printStackTrace();
 		}
+		return null;
 	}
 	
 	public Object getOrDefault(DataPointer pointer, Object def) {
@@ -389,7 +531,6 @@ public class DataBridge implements DataFileHolder {
 			e.printStackTrace();
 			return def;
 		}
-		if (V.debug) {Console.debug("", "-----Data Bridge Get or Default Value-----", "--|> Got: " + object, "--|> Returning: " + String.valueOf(object == null ? def : object));}
 		return object == null ? def : object;
 	}
 	
@@ -407,18 +548,80 @@ public class DataBridge implements DataFileHolder {
 	
 	public Map<String, Object> getValues(DataTable table, DataFileHolder fileHolder, String yamlPathTo, String row, String... extra) {
 		Map<String, Object> values = new HashMap<>();
-		if (!hasSqlEnabled() || fileHolder.forceYaml()) {
+
+		// Let's first see which storage we are using.
+		if ((hasSqlEnabled() || hasSqliteEnabled()) && (fileHolder == null || !fileHolder.forceYaml())) {
+			// MySQL or SQLite reading operation
+			// Will implement after remaining code is done.
+			String statement = "SELECT * FROM " + table.getSqlTable()
+					+ " WHERE " + table.getPrimaryKey() + " = ?";
+			try (PreparedStatement st = prepareStatement(statement)) {
+				st.setString(1, row);
+				ResultSet result = st.executeQuery();
+				if (result.next()) {
+					// Get every column from results
+					java.sql.ResultSetMetaData rsmd = result.getMetaData();
+					int columnCount = rsmd.getColumnCount();
+
+					for (int i = 1; i <= columnCount; i++) {
+						String columnName = rsmd.getColumnName(i);
+						// We'll skip the primary key, which is usually the UUID
+						if (!columnName.equals(table.getPrimaryKey())) {
+							values.put(columnName, result.getObject(columnName));
+						}
+					}
+				}
+			} catch (SQLException e) {
+				e.printStackTrace();
+			}
+		} else if (hasMongoEnabled() && (fileHolder == null || !fileHolder.forceYaml())) {
+			// MongoDB reading operation via handler
+			try {
+				String collectionName = table.getSqlTable();
+				String primaryKey = table.getPrimaryKey();
+				
+				// Call findDocument via reflection
+				java.lang.reflect.Method findMethod = mongoHandler.getClass().getMethod("findDocument", 
+					String.class, String.class, String.class);
+				Object document = findMethod.invoke(mongoHandler, collectionName, primaryKey, row);
+				
+				if (document != null) {
+					// Call keySet method on Document via reflection
+					java.lang.reflect.Method keySetMethod = document.getClass().getMethod("keySet");
+					@SuppressWarnings("unchecked")
+					java.util.Set<String> keySet = (java.util.Set<String>) keySetMethod.invoke(document);
+					
+					// Call get method for each key
+					java.lang.reflect.Method getMethod = document.getClass().getMethod("get", Object.class);
+					for (String key : keySet) {
+						if (!key.equals("_id") && !key.equals(primaryKey)) {
+							values.put(key, getMethod.invoke(document, key));
+						}
+					}
+				}
+			} catch (Exception e) {
+				e.printStackTrace();
+			}
+		} else {
+			// YAML reading operation
 			FileConfiguration df = fileHolder == null ?
 					table.getDataFileHolder(tempfly).getDataConfiguration()
 					: fileHolder.getDataConfiguration();
-			String path = yamlPathTo + "." + row + "." + U.arrayToString(extra, ".");
+			StringBuilder pathBuilder = new StringBuilder(yamlPathTo).append(".").append(row);
+			for (String e : extra) {
+				pathBuilder.append(".").append(e);
+			}
+			String path = pathBuilder.toString();
 			ConfigurationSection csValues = df.getConfigurationSection(path);
 			if (csValues != null) {
 				for (String key: csValues.getKeys(false)) {
-					values.put(key, df.get(path + "." + key));
-				}		
+					values.put(key, csValues.get(key));
+				}
 			}
 		}
+		
+		
+		// Apply any changes that we've staged locally.
 		for (StagedChange local: changes.values()) {
 			if (local.comparePathPartial(row)) {
 				values.put(local.getPath()[local.getPath().length-1], local.getData());
@@ -430,32 +633,30 @@ public class DataBridge implements DataFileHolder {
 	public void setValue(StagedChange change, boolean forceYaml) throws SQLException {
 		DataValue value = change.getValue();
 		String[] path = change.getPath();
-		if (V.debug) {Console.debug("", "-----Data Bridge Set Value-----", "--| Type: " + value.toString(), "--| Path: " + U.arrayToString(path, " | "));	}
-		if (!hasSqlEnabled() || forceYaml) {
-			int index = 0;
-			StringBuilder sb = new StringBuilder();
-			for (String s: value.getYamlPath()) {
-				sb.append((sb.length() > 0 ? "." : "") + s);
-				if (path.length > index) {
-					sb.append("." + path[index]);
+		
+		// First let's check which storage we are using.
+		if (hasSqlEnabled() || hasSqliteEnabled() && !forceYaml) {
+			// MySQL writing operation
+			PreparedStatement st = prepareStatement(
+			"UPDATE " + value.getTable().getSqlTable() + " SET " + value.getSqlColumn()
+				+ " = ? WHERE " + value.getTable().getPrimaryKey() + " = ?");
+			
+			// Safety check: if connection is closed, try to reconnect and save
+			if (st == null && hasSqliteEnabled()) {
+				try {
+					// Reconnect via handler
+					java.lang.reflect.Method getConnectionMethod = sqliteHandler.getClass().getMethod("getConnection");
+					Connection conn = (Connection) getConnectionMethod.invoke(sqliteHandler);
+					if (conn != null && !conn.isClosed()) {
+						st = conn.prepareStatement("UPDATE " + value.getTable().getSqlTable() + " SET " + value.getSqlColumn()
+							+ " = ? WHERE " + value.getTable().getPrimaryKey() + " = ?");
+					}
+				} catch (Exception e) {
+					Console.warn("Failed to reconnect for saving data: " + e.getMessage());
 				}
-				index++;
 			}
-			if (V.debug) {Console.debug("--| Setting yaml value: " + sb.toString(), "--| New data: " + String.valueOf(change.getData()));}
-			FileConfiguration yaml = change.getFileHolder() == null ?
-					value.getTable().getDataFileHolder(tempfly).getDataConfiguration()
-					: change.getFileHolder().getDataConfiguration();
-			if (!yaml.contains(sb.toString())) {
-				yaml.createSection(sb.toString());
-			}
-			yaml.set(sb.toString(), change.getData());
-		} else {
-			Console.debug("UPDATE " + value.getTable().getSqlTable() + " SET " + value.getSqlColumn()
-					+ " = ? WHERE " + value.getTable().getPrimaryKey() + " = " + path[0]);
-			PreparedStatement st = dataSource.getConnection().prepareStatement(
-					"UPDATE " + value.getTable().getSqlTable() + " SET " + value.getSqlColumn()
-					+ " = ? WHERE " + value.getTable().getPrimaryKey() + " = ?");
-			Class<?> type = value.getType();
+			
+		Class<?> type = value.getType();
 			if (type.equals(Boolean.TYPE)) {
 				st.setBoolean(1, (boolean) change.getData());
 			} else if (type.equals(Double.TYPE)) {
@@ -468,15 +669,49 @@ public class DataBridge implements DataFileHolder {
 			st.setString(2, path[0]);
 			st.execute();
 			st.close();
+
+		} else if (hasMongoEnabled() && !forceYaml) {
+			// MongoDB writing operation via handler
+			try {
+				String collectionName = value.getTable().getSqlTable();
+				String primaryKey = value.getTable().getPrimaryKey();
+				String field = value.getSqlColumn();
+				
+				// Call upsertField via reflection
+				java.lang.reflect.Method upsertMethod = mongoHandler.getClass().getMethod("upsertField", 
+					String.class, String.class, String.class, String.class, Object.class);
+				upsertMethod.invoke(mongoHandler, collectionName, primaryKey, path[0], field, change.getData());
+			} catch (Exception e) {
+				e.printStackTrace();
+			}
+
+		} else  {
+			// YAML writing operation
+			int index = 0;
+			StringBuilder sb = new StringBuilder();
+			for (String s: value.getYamlPath()) {
+				if (sb.length() > 0) {
+					sb.append(".");
+				}
+				sb.append(s);
+				if (path.length > index) {
+					sb.append(".").append(path[index]);
+				}
+				index++;
+			}
+			FileConfiguration yaml = change.getFileHolder() == null ?
+					value.getTable().getDataFileHolder(tempfly).getDataConfiguration()
+					: change.getFileHolder().getDataConfiguration();
+			if (!yaml.contains(sb.toString())) {
+				yaml.createSection(sb.toString());
+			}
+			yaml.set(sb.toString(), change.getData());
 		}
 	}
 
 	
 	public static enum DataTable {
-		TEMPFLY_DATA("uuid"),
-		ISLAND_SETTINGS;
-		
-		private DataTable() {}
+		TEMPFLY_DATA("uuid");
 		
 		private String primary;
 		
@@ -492,25 +727,15 @@ public class DataBridge implements DataFileHolder {
 			switch (this) {
 			case TEMPFLY_DATA:
 				return tempfly.getDataBridge();
-			case ISLAND_SETTINGS:
-				HookManager hooks = tempfly.getHookManager();
-				TempFlyHook[] hook;
-				if ((hook = hooks.getGenre(Genre.SKYBLOCK)) != null && hook.length > 0) {
-					return (DataFileHolder) hook[0];
-				}
-				break;
 			default:
 				return null;
 			}
-			return null;
 		}
 		
 		public String getSqlTable() {
 			switch (this) {
 			case TEMPFLY_DATA:
 				return "tempfly_data";
-			case ISLAND_SETTINGS:
-				//return tempfly.getHookManager().getGenre(Genre.SKYBLOCK)[0].getHookedPlugin() + "_island_settings";
 			default:
 				return null;
 			}
@@ -572,21 +797,22 @@ public class DataBridge implements DataFileHolder {
 				"speed",
 				new String[] {"players", "speed"},
 				false),
-		
-		
-		
-		
-		ISLAND_SETTING(
-				DataTable.ISLAND_SETTINGS,
+		PLAYER_DISPLAY_VISIBLE(
+				DataTable.TEMPFLY_DATA,
 				Boolean.TYPE,
-				null,
-				new String[] {"islands", "settings"},
-				true);
+				"display_visible",
+				new String[] {"players", "display_visible"},
+				false),
+		PLAYER_INFINITE_FIRST_USE(
+				DataTable.TEMPFLY_DATA,
+				Boolean.TYPE,
+				"infinite_first_use",
+				new String[] {"players", "infinite_first_use"},
+				false);
 		
 		private DataTable table;
 		private Class<?> type;
-		private String
-		sqlColumn;
+		private String sqlColumn;
 		
 		private String[]
 		yamlPath;
@@ -621,7 +847,7 @@ public class DataBridge implements DataFileHolder {
 		}
 	}
 	
-	protected class StagedChange {
+	public static class StagedChange {
 		DataValue value;
 		String[] path;
 		Object data;
@@ -665,6 +891,81 @@ public class DataBridge implements DataFileHolder {
 		
 	}
 
+	public void openMigrationConnection() throws SQLException {
+		// Only open migration connection for SQL databases (MySQL/SQLite)
+		// MongoDB doesn't need a separate connection
+		if (hasSqlEnabled() || hasSqliteEnabled()) {
+			if (migrationConnection == null || migrationConnection.isClosed()) {
+				if (hasSqlEnabled()) {
+					migrationConnection = dataSource.getConnection();
+				} else if (hasSqliteEnabled()) {
+					// Get connection from SQLite handler via reflection
+					try {
+						java.lang.reflect.Method getConnectionMethod = sqliteHandler.getClass().getMethod("getConnection");
+						migrationConnection = (Connection) getConnectionMethod.invoke(sqliteHandler);
+					} catch (Exception e) {
+						throw new SQLException("Failed to get SQLite connection for migration", e);
+					}
+				}
+			}
+		}
+	}
+
+	public void closeMigrationConnection() {
+		if (migrationConnection != null) {
+			try { migrationConnection.close(); }
+			catch (SQLException e) { e.printStackTrace(); }
+		}
+	}
+
+	// We don't want to leave any data leaks on shutdown or disable, so let's ensure any database connections are closed.
+	// Closure will check each storage in it's priority order and close whichever is active.
+	public void shutdown() {
+		// SYNCHRONOUSLY commit any remaining changes before cleanup - we can't use async during shutdown!
+		// If we use the async commitAll(), the executor might try to execute after the MongoDB client closes.
+		executeCommit();
+		
+		// Now shut down the executor and wait for any lingering tasks
+		executor.shutdown(); // Stop accepting new tasks
+		try {
+			// Wait up to 10 seconds for existing tasks to complete
+			if (!executor.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
+				Console.warn("Executor did not terminate in time, forcing shutdown...");
+				executor.shutdownNow(); // Force shutdown
+			}
+		} catch (InterruptedException e) {
+			Console.warn("Executor shutdown interrupted!");
+			executor.shutdownNow();
+			Thread.currentThread().interrupt();
+		}
+
+		// MySQL cleanup is handled by MySQL itself via connection pooling, which means we don't need to do anything for it.
+
+		// MongoDB cleanup via handler
+		if (mongoHandler != null) {
+			try {
+				java.lang.reflect.Method closeMethod = mongoHandler.getClass().getMethod("close");
+				closeMethod.invoke(mongoHandler);
+			} catch (Exception e) {
+				Console.warn("Could not close MongoDB connection cleanly! Reason: " + e.getMessage());
+			}
+		}
+
+		// SQLite cleanup via handler
+		if (sqliteHandler != null) {
+			try {
+				java.lang.reflect.Method closeMethod = sqliteHandler.getClass().getMethod("close");
+				closeMethod.invoke(sqliteHandler);
+			} catch (Exception e) {
+				Console.warn("Could not close SQLite connection cleanly! Reason: " + e.getMessage());
+			}
+		}
+
+		// YAML cleanup isn't necessary as there's no persistent connection. Simply committing remaining changes is sufficient.
+
+		// Migration cleanup
+		closeMigrationConnection();
+	}
 	@Override
 	public File getDataFile() {
 		return dataf;
@@ -691,3 +992,6 @@ public class DataBridge implements DataFileHolder {
 	}
 
 }
+
+
+

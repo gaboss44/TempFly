@@ -1,5 +1,5 @@
 
-CREATE TABLE IF NOT EXISTS TEMPFLY_DATA
+CREATE TABLE IF NOT EXISTS tempfly_data
 (
     uuid                    CHAR(36)                       NOT NULL,
     player_time             DOUBLE(10, 2)    DEFAULT 0,
@@ -9,8 +9,11 @@ CREATE TABLE IF NOT EXISTS TEMPFLY_DATA
     last_daily_bonus        BIGINT           DEFAULT 0,
     trail                   VARCHAR(32)      DEFAULT NULL,
     infinite                BOOLEAN          DEFAULT 0,
+    infinite_first_use      BOOLEAN          DEFAULT 1,
     bypass                  BOOLEAN          DEFAULT 0,
     speed                   DOUBLE(5, 2)     DEFAULT -999.00,
+    display_visible         BOOLEAN          DEFAULT 1,
 
     PRIMARY KEY (uuid)
 );
+

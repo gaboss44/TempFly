@@ -44,6 +44,7 @@ import com.moneybags.tempfly.hook.region.CompatRegion;
 import com.moneybags.tempfly.user.FlightUser;
 import com.moneybags.tempfly.user.UserLoader;
 import com.moneybags.tempfly.util.Console;
+import com.moneybags.tempfly.util.U;
 import com.moneybags.tempfly.util.V;
 import com.moneybags.tempfly.util.data.Reloadable;
 
@@ -219,7 +220,7 @@ public class FlightManager implements Listener, Reloadable {
 	 * Called on plugin disable, saves users and cleans up.
 	 */
 	public void onDisable() {
-		for (FlightUser user : getUsers()) {
+		for (FlightUser user : new ArrayList<>(users.values())) {
 			removeUser(user.getPlayer(), true);
 		}
 	}
@@ -449,11 +450,15 @@ public class FlightManager implements Listener, Reloadable {
 		if (user == null) {
 			return;
 		}
+		// Let's grab the fly state before checking enabled state.
+		boolean wasFlying = user.getPlayer().isFlying();
 		user.resetIdleTimer();
 		if (!e.getFrom().getBlock().equals(e.getTo().getBlock())) {
 			updateLocation(user, e.getFrom(), e.getTo(), false, false);
 		}
-		user.applyFlightCorrect();
+		// Restore fly state on teleport (don't want teleport to automatically
+		// start fly timers when the user wasn't already flying)
+		user.applyFlightCorrect(wasFlying);
 	}
 
 	/**
@@ -473,7 +478,9 @@ public class FlightManager implements Listener, Reloadable {
 		// If the user has flight enabled, we need to correct their speed so it doesnt
 		// reset to 1.
 		if (user.hasFlightEnabled()) {
-			user.applyFlightCorrect();
+			// Since user is respawning, we're going to set fly stste to FALSE just
+			// like Vanilla.
+			user.applyFlightCorrect(false);
 			user.applySpeedCorrect(false, 1);
 		}
 		user.enforce(1);
@@ -484,6 +491,8 @@ public class FlightManager implements Listener, Reloadable {
 	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
 	public void onChangedWorld(PlayerChangedWorldEvent e) {
+		Console.debug("------on world change------", "--|> " + e.getPlayer().getUniqueId());
+		// Verify that we have a player
 		if (!hasUser(e.getPlayer())) {
 			return;
 		}
@@ -491,24 +500,61 @@ public class FlightManager implements Listener, Reloadable {
 		if (user == null) {
 			return;
 		}
+		// Let's grab the fly state before checking enabled state.
+		boolean wasFlying = user.getPlayer().isFlying();
 		user.resetIdleTimer();
 		// The from coordinate really doesn't matter here, just the world.
 		updateLocation(user, new Location(e.getFrom(), 0, 0, 0), user.getPlayer().getLocation(), true, false);
-		// If the user has flight enabled, we need to correct their speed so it doesnt
-		// reset to 1.
+		// If the user has flight enabled, we need to check HOW it's enabled.
 		if (user.hasFlightEnabled()) {
-			user.applyFlightCorrect();
+			// Since it's enabled due to fly command, let's correct their fly speed so
+			// it doesn't get reset to 1 and let's ensure their fly state is unchanged.
+			user.applyFlightCorrect(wasFlying);
 			user.applySpeedCorrect(true, 10);
-
+		} else {
+			// Since their flight was disabled, let's see if was because of their game mode.
+			// We don't want spectators falling into the void, do we?
+			GameMode gm = user.getPlayer().getGameMode();
+			// Check if they are in a fly-enabled mode
+			if (gm == GameMode.CREATIVE && V.creativeTimer) {
+				// Since they were in creative, let's not remove flight.
+				Console.debug("--|>GameMode: " + gm);
+				if (wasFlying) {
+					user.applyFlightCorrect(true);
+					user.applySpeedCorrect(true, 10);
+				} else {
+					user.disableFlight(-1, false);
+					Console.debug("--|> Flight was not enabled before world change for CREATIVE.");
+				}
+			} else if (gm == GameMode.SPECTATOR) {
+				// Since they were in spectator, let's not give them a 1-way
+				// ticket to the void.
+				Console.debug("GameMode: " + gm);
+				if (wasFlying) {
+					user.applyFlightCorrect(true);
+					user.applySpeedCorrect(true, 10);
+				}
+			} else if (gm == GameMode.SURVIVAL) {
+				// Since they were in survival, let's use the last fly state
+				// they had before changing worlds.
+				Console.debug("GameMode: " + gm);
+				if (wasFlying) {
+					boolean canFly = user.enableFlight();
+					if (!canFly) {
+						user.disableFlight(-1, false);
+						Console.debug("--|> Flight disabled due to world requirements for SURVIVAL.");
+					} else {
+						user.applyFlightCorrect(true);
+						user.applySpeedCorrect(true, 10);
+						Console.debug("--|> Flight maintained due to world requirements for SURVIVAL and flight was permitted.");
+					}
+				} else {
+					user.disableFlight(-1, false);
+					Console.debug("--|> Flight was not enabled before world change for SURVIVAL.");
+				}
+			}
 		}
-		// TODO flight cannot just be enforced on every world change as it will break
-		// essentials fly compatibility. Must be enforced
-		// when something happens to actually disable the flight, impossible to check if
-		// it should be disabled here...
-
-		// else if (!user.hasFlightEnabled() && user.getPlayer().getAllowFlight()){
-		// user.enforce(1);
-		// }
+		Console.debug("--|> World change flight processing complete.");
 	}
 
 	/**
@@ -516,6 +562,7 @@ public class FlightManager implements Listener, Reloadable {
 	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
 	public void onChangedGamemode(PlayerGameModeChangeEvent e) {
+		Console.debug("------on game mode change------", "--|> " + e.getPlayer().getUniqueId());
 		if (!hasUser(e.getPlayer())) {
 			return;
 		}
@@ -523,8 +570,10 @@ public class FlightManager implements Listener, Reloadable {
 		if (user == null) {
 			return;
 		}
+		// Grab current fly state
+		boolean wasFlying = user.getPlayer().isFlying();
 		user.resetIdleTimer();
-		user.applyFlightCorrect();
+		user.applyFlightCorrect(wasFlying);
 		if (e.getNewGameMode() == GameMode.CREATIVE && V.creativeTimer) {
 			if (!user.hasFlightEnabled() && !user.enableFlight()) {
 				user.enforce(1);
@@ -647,6 +696,46 @@ public class FlightManager implements Listener, Reloadable {
 	
 	@EventHandler(priority = EventPriority.NORMAL, ignoreCancelled = false)
 	public void onFly(PlayerToggleFlightEvent e) {
-		Console.debug("----------- Normal ------------", e.getPlayer().getName() + " toggled flight!", "Cancelled: " + e.isCancelled(), "Flying: " + e.isFlying());
+		Console.debug("----------- Normal ------------",
+			e.getPlayer().getName() + " toggled flight!",
+			"Cancelled: " + e.isCancelled(),
+			"Flying: " + e.isFlying());
+		
+		// Check if player started flying (without stopping)
+		if (!e.isFlying()) {
+			return;
+		}
+
+		// Get FlightUser
+		Player p = e.getPlayer();
+		FlightUser user = getUser(p);
+		if (user == null) {
+			return;
+		}
+
+		// Check if player has Infinite Flight permission and if it's the first time they had permission
+		// If so, let's automatically enable it and inform them of toggle command.
+		// If not, let's ensure first use flag is true.
+		if (user.isInfiniteFirstUse() 
+				&& p.hasPermission("tempfly.infinite")
+				&& !user.hasInfiniteFlight()) {
+			Console.debug("--|> Infinite Flight first use detected for " + p.getName() + ". Enabling infinite flight.");
+			
+			// Inform player FIRST before making any state changes
+			Console.debug("--|> Informing player of infinite flight enable.");
+			Console.debug("--|> flyInfiniteFirstUse message: " + V.flyInfiniteFirstUse);
+			U.m(p, V.flyInfiniteFirstUse);
+			
+			// Enable infinite flight
+			user.setInfiniteFlight(true);
+
+			// Update first use flag to skip this check next time
+			user.setInfiniteFirstUse(false);
+		} else if (!p.hasPermission("tempfly.infinite") && !user.isInfiniteFirstUse()){
+			// Ensure first use flag is true for future checks
+			Console.debug("--|> Player lost infinite flight permission, disabling infinite flight and first use flag.");
+			user.setInfiniteFlight(false);
+			user.setInfiniteFirstUse(true);
+		}
 	}
 }

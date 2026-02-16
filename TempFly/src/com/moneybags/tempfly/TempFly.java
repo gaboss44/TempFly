@@ -1,11 +1,11 @@
 package com.moneybags.tempfly;
 
-import java.io.IOException;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -15,7 +15,6 @@ import org.bukkit.scheduler.BukkitTask;
 
 import com.moneybags.tempfly.aesthetic.ActionBarAPI;
 import com.moneybags.tempfly.aesthetic.ClipAPI;
-import com.moneybags.tempfly.aesthetic.MvdWAPI;
 import com.moneybags.tempfly.aesthetic.TitleAPI;
 import com.moneybags.tempfly.aesthetic.particle.Particles;
 import com.moneybags.tempfly.command.CommandManager;
@@ -83,7 +82,7 @@ public class TempFly extends JavaPlugin {
 		
 		try {
 			this.bridge   = new DataBridge(this);
-		} catch (IOException | SQLException e1) {
+		} catch (SQLException e1) {
 			e1.printStackTrace();
 			getServer().getPluginManager().disablePlugin(this);
 			return;
@@ -140,10 +139,6 @@ public class TempFly extends JavaPlugin {
 		
 		TitleAPI.initialize(this);
 		
-		if (Bukkit.getPluginManager().isPluginEnabled("MVdWPlaceholderAPI")) {
-			Console.info("Initializing MvdwAPI");
-			MvdWAPI.initialize(this);
-		}
 		if (Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI")) {
 			Console.info("Initializing ClipAPI");
 			ClipAPI.initialize(this);
@@ -157,9 +152,16 @@ public class TempFly extends JavaPlugin {
 	
 	@Override
 	public void onDisable() {
-		flight.onDisable();
-		gui.endAllSessions();
-		bridge.commitAll();
+		if (flight != null) {
+			flight.onDisable();
+		}
+		if (gui != null) {
+			gui.endAllSessions();
+		}
+		if (bridge != null) {
+			bridge.commitAll();
+			bridge.shutdown();
+		}
 	}
 	
 	/*
@@ -172,6 +174,7 @@ public class TempFly extends JavaPlugin {
 		bridge.commitAll();
 		Files.createFiles(this);
 		V.loadValues();
+		initializeAesthetics();
 		initializeGui();
 		
 		flight.onTempflyReload();
